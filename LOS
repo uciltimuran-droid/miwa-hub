@@ -1,0 +1,523 @@
+-- MiwaXHX_LegendsPanel_AllInOne.lua
+-- Single LocalScript. Built for your OWN game/testing only.
+-- Features:
+--  • Fly / Unfly
+--  • Teleport to islands (stable CFrame + tween fallback)
+--  • Teleport to player (fires server RemoteEvent if available)
+--  • Auto Race (R2: Instant Win style) - teleport to finish repeatedly
+--  • Auto Win (same as above)
+--  • Auto Rebirth (fires a Remote or clicks a GUI button if configured)
+--  • No-AFK (small periodic movement to avoid idle)
+--  • WalkSpeed / JumpPower sliders
+--  • Minimize, draggable, modern UI
+--  • Toggleable features with error-safe behavior
+--
+-- CONFIG: Edit these to match your game's objects / remote names.
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+
+-- ========== CONFIG ==========
+-- Island list: names & positions (edit to real positions in your map)
+local ISLANDS = {
+    {name = "Grass Island", pos = Vector3.new(100, 10, 0)},
+    {name = "Snow Island",  pos = Vector3.new(500, 12, -50)},
+    {name = "Desert Island",pos = Vector3.new(900, 8, 200)},
+    {name = "Volcano Island",pos = Vector3.new(1300, 20, 400)},
+    {name = "Space Island", pos = Vector3.new(1700, 300, 800)},
+    {name = "Cloud Island", pos = Vector3.new(2100, 150, -300)},
+}
+
+-- Name of finish part or model in workspace (script will search for this name)
+local RACE_FINISH_NAME = "RaceFinish"
+
+-- Remote names (if your server exposes these; optional)
+local REMOTE_FINISH_NOTIFY = "MiwaXHX_NotifyFinish" -- if present in ReplicatedStorage, script fires it when doing AutoWin
+local REMOTE_TELEPORT_PLAYER = "MiwaXHX_TeleportPlayer" -- server RemoteEvent to request teleporting other players (takes targetUserId, Vector3 pos)
+local REMOTE_REBIRTH = "MiwaXHX_Rebirth" -- remote to call to rebirth (if your game uses a Remote)
+
+-- GUI path to a rebirth button if there is no remote (string pattern, e.g. "PlayerGui.ScreenGui.Main.RebirthButton")
+-- If you set REBIRTH_BUTTON_PATH, script will try to FindFirstChildByPath-like lookup on PlayerGui.
+local REBIRTH_BUTTON_PATH = nil -- set to "ScreenGui.RebirthGui.RebirthBtn" if you have one under PlayerGui
+
+-- Teleport tuning
+local TELEPORT_Y_OFFSET = 6
+local TP_TWEEN_TIME = 0.18
+local TP_SAFE_RADIUS = 3
+
+-- Auto timings
+local AUTOWIN_INTERVAL = 0.9 -- seconds between teleports while AutoWin enabled
+local AUTOREBIRTH_INTERVAL = 2.2 -- seconds between attempts
+local NOAFK_INTERVAL = 45 -- seconds
+
+-- Fly settings
+local FLY_SPEED = 120
+local FLY_SMOOTH = 0.16
+
+-- Slider limits
+local MAX_WALKSPEED = 250
+local MAX_JUMP = 250
+
+-- ============================
+-- Internal state
+-- ============================
+local flyEnabled = false
+local autoWinEnabled = false
+local autoRebirthEnabled = false
+local noAfkEnabled = false
+local autoRaceEnabled = false -- for R2 instant approach this will act like autoWin
+local uiOpen = true
+
+local originalWalkSpeed = nil
+local originalJumpPower = nil
+
+-- Fly BodyVelocity
+local FlyBV = Instance.new("BodyVelocity")
+FlyBV.MaxForce = Vector3.new(1e5, 1e5, 1e5)
+FlyBV.Name = "MiwaXHX_FlyBV"
+FlyBV.Velocity = Vector3.new(0,0,0)
+
+-- ============================
+-- Helpers
+-- ============================
+local function safeFindInWorkspace(name)
+    if not name then return nil end
+    local found = workspace:FindFirstChild(name)
+    if found then return found end
+    for _,v in ipairs(workspace:GetDescendants()) do
+        if v.Name == name then return v end
+    end
+    return nil
+end
+
+local function getCharacter()
+    return player.Character or player.CharacterAdded:Wait()
+end
+
+local function getHRP(char)
+    return char and (char:FindFirstChild("HumanoidRootPart") or char:WaitForChild("HumanoidRootPart",5))
+end
+
+local function teleportCFrame(char, cframe)
+    local hrp = getHRP(char)
+    if not hrp then return false end
+    local ok = pcall(function() hrp.CFrame = cframe end)
+    if not ok then
+        -- fallback to tweening CFrame (some exploit runtimes allow this)
+        pcall(function()
+            TweenService:Create(hrp, TweenInfo.new(TP_TWEEN_TIME, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {CFrame = cframe}):Play()
+        end)
+    end
+    return true
+end
+
+local function stableTeleport(char, pos)
+    if not char then char = getCharacter() end
+    if not pos then return end
+    local safeCFrame = CFrame.new(pos + Vector3.new(0, TELEPORT_Y_OFFSET, 0))
+    teleportCFrame(char, safeCFrame)
+end
+
+local function tryFireRemote(name, ...)
+    local s = ReplicatedStorage:FindFirstChild(name)
+    if s and s:IsA("RemoteEvent") then
+        pcall(function() s:FireServer(...) end)
+        return true
+    end
+    return false
+end
+
+-- try to find and click a UI button under PlayerGui by a dot-separated path: "ScreenGui.MyGui.Frame.Button"
+local function findGuiByPath(root, path)
+    if not root or not path or path == "" then return nil end
+    local current = root
+    for part in string.gmatch(path, "([^%.]+)") do
+        current = current:FindFirstChild(part)
+        if not current then return nil end
+    end
+    return current
+end
+
+-- attempt rebirth via Remote or by clicking GUI button
+local function attemptRebirth()
+    -- 1) try remote
+    local fired = false
+    if REMOTE_REBIRTH then
+        fired = tryFireRemote(REMOTE_REBIRTH)
+    end
+    if fired then return true end
+    -- 2) try clicking GUI
+    if REBIRTH_BUTTON_PATH then
+        local btn = findGuiByPath(playerGui, REBIRTH_BUTTON_PATH)
+        if btn and btn:IsA("TextButton") then
+            pcall(function() btn:Activate() end)
+            return true
+        end
+    end
+    return false
+end
+
+-- find finish part (caches quickly)
+local function findFinishPart()
+    return safeFindInWorkspace(RACE_FINISH_NAME)
+end
+
+-- Teleport other player via server Remote: expects remote REMOTE_TELEPORT_PLAYER to accept (targetUserId, Vector3 pos)
+local function requestTeleportPlayer(targetPlayer, pos)
+    local remote = ReplicatedStorage:FindFirstChild(REMOTE_TELEPORT_PLAYER)
+    if remote and remote:IsA("RemoteEvent") and targetPlayer then
+        pcall(function() remote:FireServer(targetPlayer.UserId, pos) end)
+    else
+        -- if remote missing, do nothing (we avoid client-side teleporting other players)
+    end
+end
+
+-- record original stats
+local function recordOriginalStats()
+    local char = player.Character
+    if char then
+        local hum = char:FindFirstChildOfClass("Humanoid")
+        if hum then
+            originalWalkSpeed = originalWalkSpeed or hum.WalkSpeed
+            originalJumpPower = originalJumpPower or hum.JumpPower
+        end
+    end
+end
+recordOriginalStats()
+
+-- ============================
+-- Fly logic
+-- ============================
+local function enableFly()
+    if flyEnabled then return end
+    local char = getCharacter()
+    local hrp = getHRP(char)
+    if not hrp then return end
+    FlyBV.Parent = hrp
+    flyEnabled = true
+end
+
+local function disableFly()
+    if not flyEnabled then return end
+    FlyBV.Parent = nil
+    flyEnabled = false
+end
+
+-- RunService step for fly movement
+RunService:BindToRenderStep("MiwaXHX_FlyStep", Enum.RenderPriority.Camera.Value + 1, function()
+    if not flyEnabled then return end
+    local char = player.Character
+    if not char then return end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+    local cam = workspace.CurrentCamera
+    local move = Vector3.new(0,0,0)
+    local forward = (UserInputService:IsKeyDown(Enum.KeyCode.W) and 1 or 0) - (UserInputService:IsKeyDown(Enum.KeyCode.S) and 1 or 0)
+    local right   = (UserInputService:IsKeyDown(Enum.KeyCode.D) and 1 or 0) - (UserInputService:IsKeyDown(Enum.KeyCode.A) and 1 or 0)
+    local updown  = (UserInputService:IsKeyDown(Enum.KeyCode.E) and 1 or 0) - (UserInputService:IsKeyDown(Enum.KeyCode.Q) and 1 or 0)
+    if forward ~= 0 then move = move + cam.CFrame.LookVector * forward end
+    if right ~= 0 then move = move + cam.CFrame.RightVector * right end
+    if updown ~= 0 then move = move + Vector3.new(0, updown, 0) end
+    if move.Magnitude > 0 then
+        local desired = move.Unit * FLY_SPEED
+        FlyBV.Velocity = FlyBV.Velocity:Lerp(desired, FLY_SMOOTH)
+    else
+        FlyBV.Velocity = FlyBV.Velocity:Lerp(Vector3.new(0,0,0), FLY_SMOOTH)
+    end
+end)
+
+-- ============================
+-- UI BUILD (draggable)
+-- ============================
+local function MakeUI()
+    local screenGui = Instance.new("ScreenGui")
+    screenGui.Name = "MiwaXHX_Panel"
+    screenGui.ResetOnSpawn = false
+    screenGui.Parent = playerGui
+
+    local main = Instance.new("Frame")
+    main.Name = "Main"
+    main.Size = UDim2.new(0, 380, 0, 460)
+    main.Position = UDim2.new(0.03, 0, 0.12, 0)
+    main.AnchorPoint = Vector2.new(0,0)
+    main.BackgroundColor3 = Color3.fromRGB(20,20,24)
+    main.BorderSizePixel = 0
+    main.Parent = screenGui
+    local mainCorner = Instance.new("UICorner", main); mainCorner.CornerRadius = UDim.new(0,12)
+
+    local title = Instance.new("TextLabel", main)
+    title.Size = UDim2.new(1, -24, 0, 46)
+    title.Position = UDim2.new(0, 12, 0, 8)
+    title.BackgroundTransparency = 1
+    title.Font = Enum.Font.GothamBold
+    title.TextSize = 16
+    title.Text = "MiwaXHX • Legends Panel (R2 Instant Win)"
+    title.TextColor3 = Color3.fromRGB(235,235,240)
+    title.TextXAlignment = Enum.TextXAlignment.Left
+
+    local minimize = Instance.new("TextButton", main)
+    minimize.Size = UDim2.new(0,80,0,30)
+    minimize.Position = UDim2.new(1, -92, 0, 8)
+    minimize.Text = "Minimize"
+    minimize.Font = Enum.Font.Gotham
+    minimize.TextSize = 12
+    minimize.BackgroundColor3 = Color3.fromRGB(40,40,44)
+    minimize.TextColor3 = Color3.fromRGB(230,230,230)
+    local minCorner = Instance.new("UICorner", minimize); minCorner.CornerRadius = UDim.new(0,8)
+
+    -- content scroller
+    local content = Instance.new("ScrollingFrame", main)
+    content.Position = UDim2.new(0,12,0,62)
+    content.Size = UDim2.new(1, -24, 1, -74)
+    content.CanvasSize = UDim2.new(0,0,0,0)
+    content.BackgroundTransparency = 1
+    content.ScrollBarThickness = 8
+    local layout = Instance.new("UIListLayout", content); layout.Padding = UDim.new(0,8)
+    layout.SortOrder = Enum.SortOrder.LayoutOrder
+
+    -- helper row creator
+    local function newRow(h)
+        local r = Instance.new("Frame")
+        r.Size = UDim2.new(1,0,0,h or 36)
+        r.BackgroundTransparency = 1
+        r.BorderSizePixel = 0
+        return r
+    end
+
+    local function toggleRow(labelText, initial, callback)
+        local r = newRow(44); r.Parent = content
+        local lbl = Instance.new("TextLabel", r)
+        lbl.Size = UDim2.new(0.62,0,1,0)
+        lbl.BackgroundTransparency = 1
+        lbl.Text = labelText
+        lbl.Font = Enum.Font.Gotham
+        lbl.TextSize = 14
+        lbl.TextColor3 = Color3.fromRGB(230,230,235)
+        lbl.TextXAlignment = Enum.TextXAlignment.Left
+
+        local btn = Instance.new("TextButton", r)
+        btn.Size = UDim2.new(0, 100, 0, 28)
+        btn.Position = UDim2.new(1, -110, 0.5, -14)
+        btn.BackgroundColor3 = Color3.fromRGB(48,48,56)
+        btn.Text = initial and "ON" or "OFF"
+        btn.Font = Enum.Font.GothamSemibold
+        btn.TextSize = 13
+        btn.TextColor3 = Color3.fromRGB(236,236,236)
+        local c = Instance.new("UICorner", btn); c.CornerRadius = UDim.new(0,8)
+        btn.MouseButton1Click:Connect(function()
+            initial = not initial
+            btn.Text = initial and "ON" or "OFF"
+            pcall(function() callback(initial) end)
+        end)
+        return r, btn
+    end
+
+    -- Fly toggle
+    toggleRow("Fly (W/A/S/D + E/Q)", false, function(state)
+        if state then enableFly() else disableFly() end
+    end)
+
+    -- Auto Win (R2 instant)
+    toggleRow("Auto Win (R2 Instant)", false, function(state)
+        autoWinEnabled = state
+    end)
+
+    -- Auto Race (alias of Auto Win here)
+    toggleRow("Auto Race (Instant)", false, function(state)
+        autoRaceEnabled = state
+    end)
+
+    -- Auto Rebirth
+    toggleRow("Auto Rebirth", false, function(state)
+        autoRebirthEnabled = state
+    end)
+
+    -- No AFK
+    toggleRow("No-AFK (wiggle)", false, function(state)
+        noAfkEnabled = state
+    end)
+
+    -- Teleport players section label
+    local tpLabelRow = newRow(20); tpLabelRow.Parent = content
+    local tpLabel = Instance.new("TextLabel", tpLabelRow)
+    tpLabel.Size = UDim2.new(1,0,1,0)
+    tpLabel.BackgroundTransparency = 1
+    tpLabel.Font = Enum.Font.GothamBold
+    tpLabel.Text = "Teleports"
+    tpLabel.TextSize = 12
+    tpLabel.TextColor3 = Color3.fromRGB(200,200,205)
+    tpLabel.TextXAlignment = Enum.TextXAlignment.Left
+
+    -- create island teleport buttons
+    for i,isl in ipairs(ISLANDS) do
+        local r = newRow(36); r.Parent = content
+        local b = Instance.new("TextButton", r)
+        b.Size = UDim2.new(1,0,0,32)
+        b.BackgroundColor3 = Color3.fromRGB(56,56,62)
+        b.BorderSizePixel = 0
+        b.Font = Enum.Font.GothamSemibold
+        b.TextSize = 13
+        b.Text = "Teleport → "..isl.name
+        b.TextColor3 = Color3.fromRGB(245,245,250)
+        local c = Instance.new("UICorner", b); c.CornerRadius = UDim.new(0,8)
+        b.MouseButton1Click:Connect(function()
+            stableTeleport(getCharacter(), isl.pos)
+        end)
+    end
+
+    -- Teleport to player field
+    local tpr = newRow(44); tpr.Parent = content
+    local nameBox = Instance.new("TextBox", tpr)
+    nameBox.Position = UDim2.new(0,0,0,6)
+    nameBox.Size = UDim2.new(0.62,0,0,32)
+    nameBox.PlaceholderText = "Player name (exact) or 'All' (server remote required)"
+    nameBox.Font = Enum.Font.Gotham
+    nameBox.TextSize = 13
+    nameBox.BackgroundColor3 = Color3.fromRGB(30,30,34)
+    nameBox.TextColor3 = Color3.fromRGB(230,230,230)
+    local nbCorner = Instance.new("UICorner", nameBox); nbCorner.CornerRadius = UDim.new(0,8)
+
+    local tpBtn = Instance.new("TextButton", tpr)
+    tpBtn.Position = UDim2.new(1, -110, 0.5, -14)
+    tpBtn.Size = UDim2.new(0,100,0,28)
+    tpBtn.Text = "TP To"
+    tpBtn.Font = Enum.Font.GothamSemibold
+    tpBtn.TextSize = 13
+    tpBtn.BackgroundColor3 = Color3.fromRGB(48,120,210)
+    tpBtn.TextColor3 = Color3.fromRGB(245,245,245)
+    local tpCorner = Instance.new("UICorner", tpBtn); tpCorner.CornerRadius = UDim.new(0,8)
+    tpBtn.MouseButton1Click:Connect(function()
+        local query = tostring(nameBox.Text or ""):match("^%s*(.-)%s*$")
+        if query == "" then
+            nameBox.PlaceholderText = "Type a name"
+            return
+        end
+        if string.lower(query) == "all" then
+            -- try to request server teleport for all (requires REMOTE_TELEPORT_PLAYER remote)
+            local remote = ReplicatedStorage:FindFirstChild(REMOTE_TELEPORT_PLAYER)
+            if remote and remote:IsA("RemoteEvent") then
+                for _,pl in ipairs(Players:GetPlayers()) do
+                    if pl ~= player and pl.Character and pl.Character:FindFirstChild("HumanoidRootPart") then
+                        requestTeleportPlayer(pl, getCharacter():WaitForChild("HumanoidRootPart").Position)
+                    end
+                end
+                nameBox.Text = ""
+                return
+            else
+                nameBox.Text = ""
+                nameBox.PlaceholderText = "Server remote not found"
+                return
+            end
+        else
+            local target = Players:FindFirstChild(query)
+            if not target then
+                nameBox.Text = ""
+                nameBox.PlaceholderText = "Player not found"
+                return
+            end
+            -- request server teleport
+            requestTeleportPlayer(target, getCharacter():WaitForChild("HumanoidRootPart").Position)
+            nameBox.Text = ""
+        end
+    end)
+
+    -- WalkSpeed / Jump sliders (simple)
+    local function makeSliderRow(label, min, max, default, onChange)
+        local r = newRow(56); r.Parent = content
+        local lbl = Instance.new("TextLabel", r)
+        lbl.Size = UDim2.new(0.5,0,0,18)
+        lbl.Position = UDim2.new(0,0,0,0)
+        lbl.BackgroundTransparency = 1
+        lbl.Font = Enum.Font.Gotham
+        lbl.TextSize = 13
+        lbl.Text = label
+        lbl.TextColor3 = Color3.fromRGB(220,220,220)
+
+        local valLbl = Instance.new("TextLabel", r)
+        valLbl.Size = UDim2.new(0.5,0,0,18)
+        valLbl.Position = UDim2.new(0.5,0,0,0)
+        valLbl.BackgroundTransparency = 1
+        valLbl.Font = Enum.Font.Gotham
+        valLbl.TextSize = 13
+        valLbl.TextColor3 = Color3.fromRGB(200,200,200)
+        valLbl.TextXAlignment = Enum.TextXAlignment.Right
+        valLbl.Text = tostring(default)
+
+        local bg = Instance.new("Frame", r)
+        bg.Position = UDim2.new(0,0,0,26)
+        bg.Size = UDim2.new(1,0,0,12)
+        bg.BackgroundColor3 = Color3.fromRGB(48,48,54)
+        bg.BorderSizePixel = 0
+        local bgCorner = Instance.new("UICorner", bg); bgCorner.CornerRadius = UDim.new(0,6)
+
+        local fill = Instance.new("Frame", bg)
+        fill.Size = UDim2.new(math.clamp((default - min)/(max - min),0,1), 0, 1, 0)
+        fill.BackgroundColor3 = Color3.fromRGB(80,160,240)
+        local fillCorner = Instance.new("UICorner", fill); fillCorner.CornerRadius = UDim.new(0,6)
+
+        local dragging = false
+        local function updateFromX(x)
+            local absX = math.clamp(x - bg.AbsolutePosition.X, 0, bg.AbsoluteSize.X)
+            local pct = absX / bg.AbsoluteSize.X
+            fill.Size = UDim2.new(pct,0,1,0)
+            local val = math.floor(min + (max - min) * pct + 0.5)
+            valLbl.Text = tostring(val)
+            pcall(function() onChange(val) end)
+        end
+
+        bg.InputBegan:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 then
+                dragging = true
+                updateFromX(input.Position.X)
+            end
+        end)
+        bg.InputEnded:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end
+        end)
+        UserInputService.InputChanged:Connect(function(input)
+            if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
+                updateFromX(input.Position.X)
+            end
+        end)
+    end
+
+    -- Set initial humanoid defaults
+    local hum = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
+    local wsDefault = (hum and hum.WalkSpeed) or 16
+    local jpDefault = (hum and hum.JumpPower) or 50
+    originalWalkSpeed = originalWalkSpeed or wsDefault
+    originalJumpPower = originalJumpPower or jpDefault
+
+    makeSliderRow("WalkSpeed", 8, MAX_WALKSPEED, originalWalkSpeed, function(val)
+        local ch = player.Character
+        if ch then
+            local h = ch:FindFirstChildOfClass("Humanoid")
+            if h then pcall(function() h.WalkSpeed = val end) end
+        end
+    end)
+
+    makeSliderRow("JumpPower", 10, MAX_JUMP, originalJumpPower, function(val)
+        local ch = player.Character
+        if ch then
+            local h = ch:FindFirstChildOfClass("Humanoid")
+            if h then pcall(function() h.JumpPower = val end) end
+        end
+    end)
+
+    -- Restore defaults button
+    local restoreRow = newRow(36); restoreRow.Parent = content
+    local restoreBtn = Instance.new("TextButton", restoreRow)
+    restoreBtn.Size = UDim2.new(0,160,0,30)
+    restoreBtn.Position = UDim2.new(0,0,0.5,-15)
+    restoreBtn.Text = "Restore Defaults"
+    restoreBtn.Font = Enum.Font.GothamSemibold
+    restoreBtn.TextSize = 13
+    restoreBtn.BackgroundColor3 = Color3.fromRGB(60,60,66)
+    restoreBtn.TextColor3 = Color3.fromRGB(235,235,240)
+    local rc = Instance.new("UICorner", restoreBtn); rc.CornerRadius = UDim.new(0,8)
+    restoreBtn.MouseButton1Click:Co
